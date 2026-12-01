@@ -2740,6 +2740,18 @@ static int msgbuf_invoke_backtrace_on_core(
         NULL, 0, 0, 0, 1, !core1);
     const int decoded = read_worker_deci_result(
         buffer, request_size, nonce, out);
+    /* Extra read of the response mailbox (stability workaround; no parse, no
+     * log).  Reading the SDBGP response buffer a second time after the invoke
+     * makes the install markedly more reliable.  Possible explanations, none
+     * confirmed: (a) re-reading forces the host to take a coherent copy of the
+     * response (D-cache); (b) it consumes a stale response state that would
+     * otherwise disturb the next operation.  The read is otherwise unused.  A
+     * settle delay was tested separately and ruled out. */
+    {
+        uint8_t draw[SDBGP_SCAN_SIZE];
+        if (buffer)
+            (void)kernel_copyout(buffer, draw, sizeof(draw));
+    }
     free(packet);
     if (sent == 0 && decoded == 0)
         return 0;
