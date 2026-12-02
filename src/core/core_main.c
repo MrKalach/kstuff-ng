@@ -572,7 +572,11 @@ struct shellcore_patch
 #include "shellcore_patches/1_00.h"
 #include "shellcore_patches/1_01.h"
 #include "shellcore_patches/1_02.h"
+#include "shellcore_patches/1_05.h"
+#include "shellcore_patches/1_10.h"
+#include "shellcore_patches/1_11.h"
 #include "shellcore_patches/1_12.h"
+#include "shellcore_patches/1_13.h"
 #include "shellcore_patches/1_14.h"
 #include "shellcore_patches/2_00.h"
 #include "shellcore_patches/2_20.h"
@@ -1139,32 +1143,24 @@ static int install_shellcore_power_hooks(
     enum kit_type kit = get_kit_type();
     if(kit != KIT_RETAIL)
     {
-        /* Kit callsites are checked against the matching ShellCore ELFs. */
-        if(profile->firmware == 0x1200U && kit == KIT_TESTKIT)
-        {
-            shell_site = 0x676b60U;
-            shell_call = 0x677552U;
-            shell_suspend_call = 0x67727cU;
-        }
-        else if(profile->firmware == 0x1200U && kit == KIT_DEVKIT)
-        {
-            shell_site = 0x678710U;
-            shell_call = 0x679102U;
-            shell_suspend_call = 0x678e2cU;
-        }
-        else if(profile->firmware == 0x1360U && kit == KIT_TESTKIT)
-        {
-            shell_site = 0x6bd810U;
-            shell_call = 0x6be202U;
-            shell_suspend_call = 0x6bdf2cU;
-        }
-        else if(profile->firmware == 0x1360U && kit == KIT_DEVKIT)
-        {
-            shell_site = 0x6bf3e0U;
-            shell_call = 0x6bfdd2U;
-            shell_suspend_call = 0x6bfafcU;
-        }
-        else
+        static const struct {
+            uint16_t firmware;
+            enum kit_type kit;
+            uint32_t site, call, suspend_call;
+        } kit_profiles[] = {
+#include "fpkg-kit-shellcore-profiles.inc"
+        };
+        size_t i;
+        for(i = 0; i < sizeof(kit_profiles) / sizeof(kit_profiles[0]); i++)
+            if(kit_profiles[i].firmware == profile->firmware &&
+               kit_profiles[i].kit == kit)
+            {
+                shell_site = kit_profiles[i].site;
+                shell_call = kit_profiles[i].call;
+                shell_suspend_call = kit_profiles[i].suspend_call;
+                break;
+            }
+        if(i == sizeof(kit_profiles) / sizeof(kit_profiles[0]))
             return 0;
     }
     const uint64_t site = base + shell_site;
@@ -1389,7 +1385,11 @@ enum kit_type kit = get_kit_type();
     FW(100);
     FW(101);
     FW(102);
+    FW(105);
+    FW(110);
+    FW(111);
     FW(112);
+    FW(113);
     FW(114);
     FW(200);
     FW(220);
@@ -2002,7 +2002,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
                                "Retail";
 
     char msg[128];
-    snprintf(msg, sizeof(msg), "Welcome To Kstuff NG 1.01\nPlayStation 5 FW: %x.%02x (%s)\nBy EchoStretch, Drakmor, ArkSama and Fuuko",
+    snprintf(msg, sizeof(msg), "Welcome To Kstuff NG 1.02\nPlayStation 5 FW: %x.%02x (%s)\nBy EchoStretch, Drakmor, ArkSama and Fuuko",
              (unsigned int)(fwver >> 8), (unsigned int)(fwver & 0xFF), console_type);
     notify(msg);
     return 0;

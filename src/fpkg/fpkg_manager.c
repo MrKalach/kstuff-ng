@@ -28,6 +28,7 @@
 #define POWER_POLL_INTERVAL_US  100000U
 #define FPKG_GROUPED_WRITE_LIMIT 5U
 #define FPKG_RESUME_EVENT_ENTRY_LIMIT 1024U
+#define FPKG_SLEEP_SECURITY_FLAG 0x04U
 
 enum {
     SYSTEM_STATE_WORKING = 1000U,
@@ -89,6 +90,7 @@ struct power_monitor_state {
     int early_resume_armed;
     int early_resume_failed;
     enum fpkg_patch_reuse patch_reuse;
+    int security_flag_restore_pending;
 };
 
 static struct power_monitor_state g_power_monitor = {
@@ -593,11 +595,6 @@ static int install_a53_write(struct fpkg_patch_transport *transport,
 
 static int install_sdbgp(uint32_t system_firmware)
 {
-    const struct a53_transport_options options = {
-        .persistent = 1,
-        .batch = 1,
-        .mixed_io = 1,
-    };
     char version[160];
     struct fpkg_patch_transport transport;
     enum fpkg_target_type local_target = FPKG_TARGET_ANY;
@@ -605,6 +602,12 @@ static int install_sdbgp(uint32_t system_firmware)
        detect_console_target(&local_target))
         return -1;
     const int direct_write = local_target == FPKG_TARGET_RETAIL;
+    const struct a53_transport_options options = {
+        .persistent = 1,
+        .batch = 1,
+        .mixed_io = 1,
+        .target = local_target,
+    };
 
     if(a53_transport_initialize(&options))
         return install_stage_failed("initialize grouped SDBGP transport",
@@ -637,7 +640,7 @@ static int install_sdbgp(uint32_t system_firmware)
     if(!transport.publish_code)
         return install_stage_failed(
             "validate cross-core SDBGP publication layout", -1);
-    if(target == FPKG_TARGET_RETAIL && firmware <= 0x11400000U)
+    if(firmware <= 0x11400000U)
         return install_a53_write(&transport, firmware, target);
     if(a53_transport_enable_grouped_fpkg(
             &transport, FPKG_GROUPED_WRITE_LIMIT))
@@ -917,6 +920,44 @@ static void complete_resume_gate_request(struct power_monitor_state *monitor,
     monitor->completion_bits = 0;
 }
 
+static int restore_sleep_security_flag(struct power_monitor_state *monitor)
+{
+    if(!monitor->security_flag_restore_pending)
+        return 0;
+    uint32_t flags = 0;
+    if(kernel_get_secflags(&flags) ||
+       ((flags & FPKG_SLEEP_SECURITY_FLAG) == 0 &&
+        kernel_set_secflags(flags | FPKG_SLEEP_SECURITY_FLAG)))
+    {
+        klog_printf("kstuff-ng: fpkg-resume: [!] security_flags bit 0x04 restore failed; reboot required\n");
+        return -1;
+    }
+    monitor->security_flag_restore_pending = 0;
+    klog_printf("kstuff-ng: fpkg-resume: security_flags bit 0x04 restored\n");
+    return 0;
+}
+
+static int clear_sleep_security_flag(struct power_monitor_state *monitor)
+{
+    uint32_t flags = 0;
+    if(!KERNEL_ADDRESS_SECURITY_FLAGS || kernel_get_secflags(&flags))
+    {
+        klog_printf("kstuff-ng: fpkg-resume: [!] security_flags unavailable; denying suspend\n");
+        return -1;
+    }
+    if((flags & FPKG_SLEEP_SECURITY_FLAG) == 0)
+        return 0;
+    monitor->security_flag_restore_pending = 1;
+    if(kernel_set_secflags(flags & ~FPKG_SLEEP_SECURITY_FLAG))
+    {
+        klog_printf("kstuff-ng: fpkg-resume: [!] security_flags bit 0x04 clear failed; denying suspend\n");
+        (void)restore_sleep_security_flag(monitor);
+        return -1;
+    }
+    klog_printf("kstuff-ng: fpkg-resume: security_flags bit 0x04 cleared for suspend\n");
+    return 0;
+}
+
 static void poll_power_gate_request(struct power_monitor_state *monitor,
                                     int working)
 {
@@ -944,11 +985,19 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
     monitor->resume_requested = (int)request;
     if(request == FPKG_SUSPEND_PREPARE)
     {
+        if(monitor->security_flag_restore_pending)
+        {
+            klog_printf("kstuff-ng: fpkg-resume: [!] previous security_flags restore pending; denying suspend\n");
+            complete_resume_gate_request(monitor, 0);
+            return;
+        }
         enum fpkg_patch_reuse previous = monitor->patch_reuse;
         /* Invalidate before ACK: even a lost successful ACK may have allowed
          * native suspend. Only a clean rejection preserves the old patch. */
         monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
         int result = prepare_suspend_contexts(monitor);
+        if(!result)
+            result = clear_sleep_security_flag(monitor);
         if(result && previous != FPKG_PATCH_REUSE_NONE &&
            !monitor->early_resume_failed && !monitor->resume_mount_count)
             monitor->patch_reuse = FPKG_PATCH_REUSE_REJECTED;
@@ -958,6 +1007,11 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
     if(request != FPKG_RESUME_REQUEST && request != FPKG_SUSPEND_CANCEL)
     {
         monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
+        complete_resume_gate_request(monitor, 0);
+        return;
+    }
+    if(restore_sleep_security_flag(monitor))
+    {
         complete_resume_gate_request(monitor, 0);
         return;
     }
@@ -1042,6 +1096,7 @@ static void *power_monitor_main(void *arg)
         }
 
         unsigned state = system_state(pattern);
+        int working = system_state_allows_fpkg(state);
         if(state != previous_state)
         {
             klog_printf("kstuff-ng: fpkg-resume: manager: state=%u pattern=0x%llx\n",
@@ -1052,12 +1107,13 @@ static void *power_monitor_main(void *arg)
          * transaction there: it can occupy this sole request consumer before
          * ShellCore reaches the gate. Consume app-resume requests only in
          * WORKING; synchronous preparation must also work before suspend. */
-        poll_power_gate_request(monitor, system_state_allows_fpkg(state));
-        if(!system_state_allows_fpkg(state))
+        poll_power_gate_request(monitor, working);
+        if(!working)
         {
             power_monitor_fail_closed(monitor, 1);
         }
-        else if(monitor->validation_required && !monitor->await_resume_request)
+        else if(!monitor->security_flag_restore_pending &&
+                monitor->validation_required && !monitor->await_resume_request)
         {
             /* Recheck WORKING immediately before touching the A53 transport.
              * The request is already serialized after OnResume. */
@@ -1102,7 +1158,16 @@ static void *power_monitor_main(void *arg)
 int fpkg_manager_firmware_supported(void)
 {
     uint32_t firmware = kernel_get_fw_version() & 0xffff0000U;
-    return fpkg_patch_firmware_supported(firmware);
+    const struct fpkg_firmware_profile *profile =
+        fpkg_firmware_profile_for(firmware >> 16);
+    if(!profile || !fpkg_patch_firmware_supported(firmware))
+        return 0;
+    if(!profile->shell_site)
+    {
+        enum fpkg_target_type target;
+        return !detect_console_target(&target) && target != FPKG_TARGET_RETAIL;
+    }
+    return 1;
 }
 
 void fpkg_manager_run_power_monitor(void)
@@ -1114,16 +1179,18 @@ void fpkg_manager_run_power_monitor(void)
 int fpkg_manager_prepare_resume_gate(void)
 {
     uint32_t firmware = kernel_get_fw_version() >> 16;
-    if(!fpkg_firmware_profile_for(firmware))
+    const struct fpkg_firmware_profile *profile =
+        fpkg_firmware_profile_for(firmware);
+    if(!profile)
         return 0;
     enum fpkg_target_type target;
     if(detect_console_target(&target))
         return -1;
     if(target != FPKG_TARGET_RETAIL &&
-       !((firmware == 0x1200U &&
-          (target == FPKG_TARGET_TESTKIT || target == FPKG_TARGET_DEVKIT)) ||
-         (firmware == 0x1360U &&
-          (target == FPKG_TARGET_TESTKIT || target == FPKG_TARGET_DEVKIT))))
+       target != FPKG_TARGET_TESTKIT &&
+       target != FPKG_TARGET_DEVKIT)
+        return 0;
+    if(target == FPKG_TARGET_RETAIL && !profile->shell_site)
         return 0;
     if(!fpkg_patch_target_supported(firmware << 16, target))
         return 0;
